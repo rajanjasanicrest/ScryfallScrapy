@@ -9,12 +9,10 @@ from itemadapter import ItemAdapter
 import json
 import os
 import threading
-import requests
-import tempfile
 from collections import defaultdict
-from dotenv import load_dotenv
-import boto3
-from botocore.exceptions import ClientError
+
+from scrapy import Request
+from scrapy.pipelines.images import ImagesPipeline
 
 
 class ScryfallPipeline:
@@ -198,213 +196,171 @@ class CardSetPipeline:
             spider.logger.info(f"To convert to JSON arrays, run: python convert_jsonl_to_json.py")
 
 
-class CardImagesPipeline:
+class ScryfallImagesPipeline(ImagesPipeline):
     """
-    Pipeline that downloads card images and uploads them to S3.
-    Adds front_url and back_url to card data.
+    Images pipeline that uses Scrapy's asynchronous downloader and S3 storage.
+    Adds front_url/back_url fields pointing to uploaded assets.
     """
-    
-    def __init__(self):
-        # Load environment variables
-        load_dotenv()
-        
-        self.bucket_name = os.getenv('AWS_BUCKET_NAME')
-        self.aws_access_key_id = os.getenv('AWS_ACCESS_KEY_ID')
-        self.aws_secret_access_key = os.getenv('AWS_SECRET_ACCESS_KEY')
-        self.aws_region_name = os.getenv('AWS_REGION_NAME', 'us-east-2')
-        
-        # Validate required credentials
-        if not all([self.bucket_name, self.aws_access_key_id, self.aws_secret_access_key]):
-            raise ValueError("Missing AWS credentials in .env file. Required: AWS_BUCKET_NAME, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY")
-        
-        # Initialize S3 client
-        self.s3_client = boto3.client(
-            's3',
-            aws_access_key_id=self.aws_access_key_id,
-            aws_secret_access_key=self.aws_secret_access_key,
-            region_name=self.aws_region_name
-        )
-        
-        # Statistics
-        self.images_uploaded = 0
-        self.images_failed = 0
-        
+
+    def __init__(self, store_uri, download_func=None, settings=None, bucket_name=None, region_name=None):
+        self.bucket_name = bucket_name
+        self.region_name = region_name or "us-east-2"
+        super().__init__(store_uri, download_func=download_func, settings=settings)
+
     @classmethod
     def from_crawler(cls, crawler):
-        """Create pipeline instance from crawler"""
-        return cls()
+        store_uri = crawler.settings.get("IMAGES_STORE")
+        if not store_uri:
+            raise ValueError("IMAGES_STORE setting is required for ScryfallImagesPipeline.")
+
+        bucket_name = crawler.settings.get("AWS_BUCKET_NAME")
+        region_name = crawler.settings.get("AWS_REGION_NAME", "us-east-2")
+
+        pipeline = super().from_crawler(crawler)
+        pipeline.bucket_name = bucket_name
+        pipeline.region_name = region_name
+        
+        # Store for logging in open_spider
+        pipeline._bucket_name = bucket_name
+        pipeline._region_name = region_name
+        pipeline._store_uri = store_uri
+        
+        return pipeline
     
     def open_spider(self, spider):
-        """Called when the spider is opened"""
-        spider.logger.info(f"CardImagesPipeline initialized. S3 Bucket: {self.bucket_name}")
-        spider.logger.info("Downloading and uploading card images to S3...")
-    
-    def _download_image(self, url, spider):
-        """Download image from URL and return temporary file path"""
-        try:
-            response = requests.get(url, timeout=30, stream=True)
-            response.raise_for_status()
-            
-            # Create temporary file
-            temp_file = tempfile.NamedTemporaryFile(delete=False, suffix='.png')
-            temp_file.write(response.content)
-            temp_file.close()
-            
-            return temp_file.name
-        except Exception as e:
-            spider.logger.error(f"Failed to download image from {url}: {e}")
-            return None
-    
-    def _upload_to_s3(self, file_path, s3_key, spider):
-        """Upload file to S3"""
-        try:
-            self.s3_client.upload_file(
-                file_path,
-                self.bucket_name,
-                s3_key,
-                ExtraArgs={'ContentType': 'image/png'}
-            )
-            
-            # Generate S3 URL (handle different S3 URL formats)
-            # Standard format: https://bucket-name.s3.region.amazonaws.com/key
-            # Virtual-hosted format: https://bucket-name.s3.amazonaws.com/key (if region is us-east-1)
-            s3_url = f"https://{self.bucket_name}.s3.{self.aws_region_name}.amazonaws.com/{s3_key}"
-            
-            return s3_url
-        except ClientError as e:
-            spider.logger.error(f"Failed to upload {s3_key} to S3: {e}")
-            return None
-        except Exception as e:
-            spider.logger.error(f"Unexpected error uploading {s3_key}: {e}")
-            return None
-    
-    def _process_single_face_card(self, card_data, spider):
-        """Process single face card - download front image"""
-        card_id = card_data.get('id')
-        set_name = card_data.get('set', 'unknown')
-        image_uris = card_data.get('image_uris', {})
-        png_url = image_uris.get('png')
-        
-        if not png_url:
-            spider.logger.warning(f"No PNG URL found for card {card_id}")
-            return card_data
-        
-        # Download image
-        temp_file = self._download_image(png_url, spider)
-        if not temp_file:
-            self.images_failed += 1
-            return card_data
-        
-        try:
-            # Upload to S3
-            s3_key = f"new/{set_name}/{card_id}_front.png"
-            front_url = self._upload_to_s3(temp_file, s3_key, spider)
-            
-            if front_url:
-                card_data['front_url'] = front_url
-                self.images_uploaded += 1
-                spider.logger.debug(f"Uploaded front image for card {card_id}")
-            else:
-                self.images_failed += 1
-        finally:
-            # Clean up temporary file
-            try:
-                os.unlink(temp_file)
-            except:
-                pass
-        
-        return card_data
-    
-    def _process_two_face_card(self, card_data, spider):
-        """Process two face card - download front and back images"""
-        card_id = card_data.get('id')
-        set_name = card_data.get('set', 'unknown')
-        card_faces = card_data.get('card_faces', [])
-        
-        if len(card_faces) < 2:
-            spider.logger.warning(f"Card {card_id} has card_faces but less than 2 faces")
-            return self._process_single_face_card(card_data, spider)
-        
-        # Process front face (first in array)
-        front_face = card_faces[0]
-        front_image_uris = front_face.get('image_uris', {})
-        front_png_url = front_image_uris.get('png')
-        
-        # Process back face (second in array)
-        back_face = card_faces[1]
-        back_image_uris = back_face.get('image_uris', {})
-        back_png_url = back_image_uris.get('png')
-        
-        # Download and upload front image
-        if front_png_url:
-            temp_file = self._download_image(front_png_url, spider)
-            if temp_file:
-                try:
-                    s3_key = f"new/{set_name}/{card_id}_front.png"
-                    front_url = self._upload_to_s3(temp_file, s3_key, spider)
-                    if front_url:
-                        card_data['front_url'] = front_url
-                        self.images_uploaded += 1
-                        spider.logger.debug(f"Uploaded front image for card {card_id}")
-                    else:
-                        self.images_failed += 1
-                finally:
-                    try:
-                        os.unlink(temp_file)
-                    except:
-                        pass
-            else:
-                self.images_failed += 1
-        else:
-            spider.logger.warning(f"No front PNG URL found for card {card_id}")
-        
-        # Download and upload back image
-        if back_png_url:
-            temp_file = self._download_image(back_png_url, spider)
-            if temp_file:
-                try:
-                    s3_key = f"new/{set_name}/{card_id}_back.png"
-                    back_url = self._upload_to_s3(temp_file, s3_key, spider)
-                    if back_url:
-                        card_data['back_url'] = back_url
-                        self.images_uploaded += 1
-                        spider.logger.debug(f"Uploaded back image for card {card_id}")
-                    else:
-                        self.images_failed += 1
-                finally:
-                    try:
-                        os.unlink(temp_file)
-                    except:
-                        pass
-            else:
-                self.images_failed += 1
-        else:
-            spider.logger.warning(f"No back PNG URL found for card {card_id}")
-        
-        return card_data
+        """Called when spider opens"""
+        super().open_spider(spider)
+        spider.logger.info(f"ScryfallImagesPipeline opened - bucket={self._bucket_name}, region={self._region_name}, store={self._store_uri}")
+        spider.logger.info("ScryfallImagesPipeline ready to process images")
     
     def process_item(self, item, spider):
-        """Process card item - download images and upload to S3"""
+        """Override to ensure we process items even without image_urls field"""
+        spider.logger.info(f"ScryfallImagesPipeline.process_item called for item")
+        # Set empty image_urls if not present (required by base class)
         adapter = ItemAdapter(item)
+        if 'image_urls' not in adapter or not adapter.get('image_urls'):
+            adapter['image_urls'] = []
+            spider.logger.debug(f"Set empty image_urls field on item")
         
-        # Only process CardItem
-        if 'set_name' in adapter and 'language' in adapter and 'card_data' in adapter:
-            card_data = adapter['card_data']
-            
-            # Check if card has card_faces (two-face card)
-            if 'card_faces' in card_data and card_data['card_faces']:
-                card_data = self._process_two_face_card(card_data, spider)
-            else:
-                # Single face card
-                card_data = self._process_single_face_card(card_data, spider)
-            
-            # Update the card_data in the item
-            adapter['card_data'] = card_data
+        # Log item structure for debugging
+        card_data = adapter.get("card_data", {})
+        card_id = card_data.get("id", "unknown")
+        spider.logger.info(f"Processing item for card {card_id}")
         
+        # Call parent process_item
+        result = super().process_item(item, spider)
+        spider.logger.debug(f"Parent process_item returned: {type(result)}")
+        return result
+
+    def get_media_requests(self, item, info):
+        """Generate media requests for card images"""
+        info.spider.logger.info(f"ScryfallImagesPipeline.get_media_requests called")
+        adapter = ItemAdapter(item)
+        card_data = adapter.get("card_data", {})
+        set_name = adapter.get("set_name", "unknown")
+        language = adapter.get("language", "en")
+        card_id = card_data.get("id")
+
+        if not card_id:
+            info.spider.logger.warning(f"No card ID found, skipping image download")
+            return []
+
+        # Single face defaults
+        media_entries = []
+        card_faces = card_data.get("card_faces") or []
+
+        if card_faces:
+            info.spider.logger.debug(f"Card {card_id} has {len(card_faces)} faces")
+            # Front face
+            front_face = card_faces[0]
+            front_url = front_face.get("image_uris", {}).get("png")
+            if front_url:
+                media_entries.append(("front", front_url))
+                info.spider.logger.debug(f"Found front image URL: {front_url}")
+
+            # Back face if available
+            if len(card_faces) > 1:
+                back_face = card_faces[1]
+                back_url = back_face.get("image_uris", {}).get("png")
+                if back_url:
+                    media_entries.append(("back", back_url))
+                    info.spider.logger.debug(f"Found back image URL: {back_url}")
+        else:
+            front_url = (card_data.get("image_uris") or {}).get("png")
+            if front_url:
+                media_entries.append(("front", front_url))
+                info.spider.logger.debug(f"Found single face image URL: {front_url}")
+
+        if not media_entries:
+            info.spider.logger.warning(f"No image URLs found for card {card_id}")
+            return []
+
+        info.spider.logger.info(f"Requesting {len(media_entries)} images for card {card_id}")
+
+        requests = []
+        for face, url in media_entries:
+            req = Request(
+                url,
+                meta={
+                    "image_meta": {
+                        "set_name": set_name,
+                        "language": language,
+                        "card_id": card_id,
+                        "face": face,
+                    },
+                    "item_meta": {
+                        "set_name": set_name,
+                        "language": language,
+                    },
+                },
+            )
+            info.spider.logger.debug(f"Created request for {face} image: {url}")
+            requests.append(req)
+        
+        return requests
+
+    def file_path(self, request, response=None, info=None, *, item=None):
+        meta = request.meta.get("image_meta", {})
+        set_name = meta.get("set_name", "unknown")
+        card_id = meta.get("card_id", "unknown")
+        face = meta.get("face", "front")
+        return f"new/{set_name}/{card_id}_{face}.png"
+
+    def item_completed(self, results, item, info):
+        """Called when all image downloads are completed"""
+        adapter = ItemAdapter(item)
+        front_url = None
+        back_url = None
+
+        info.spider.logger.debug(f"Processing image download results for card")
+
+        for success, data in results:
+            if not success:
+                info.spider.logger.warning(f"Image download failed: {data}")
+                continue
+            path = data.get("path")
+            if not path:
+                continue
+
+            # Determine face based on path suffix
+            if path.endswith("_front.png"):
+                front_url = self._build_s3_url(path)
+                info.spider.logger.debug(f"Front image uploaded: {front_url}")
+            elif path.endswith("_back.png"):
+                back_url = self._build_s3_url(path)
+                info.spider.logger.debug(f"Back image uploaded: {back_url}")
+
+        # Update card_data with image URLs
+        card_data = adapter.get("card_data", {})
+        if front_url:
+            card_data["front_url"] = front_url
+        if back_url:
+            card_data["back_url"] = back_url
+        adapter["card_data"] = card_data
+
         return item
-    
-    def close_spider(self, spider):
-        """Called when the spider is closed"""
-        spider.logger.info(f"CardImagesPipeline complete:")
-        spider.logger.info(f"  Images uploaded: {self.images_uploaded}")
-        spider.logger.info(f"  Images failed: {self.images_failed}")
+
+    def _build_s3_url(self, path):
+        if self.region_name == "us-east-1":
+            return f"https://{self.bucket_name}.s3.amazonaws.com/{path}"
+        return f"https://{self.bucket_name}.s3.{self.region_name}.amazonaws.com/{path}"

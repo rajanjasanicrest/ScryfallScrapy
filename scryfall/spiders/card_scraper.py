@@ -8,7 +8,7 @@ from scryfall.items import CardItem
 
 class CardScraperSpider(scrapy.Spider):
     name = "card_scraper"
-    allowed_domains = ["scryfall.com", "api.scryfall.com"]
+    allowed_domains = ["scryfall.com", "api.scryfall.com", 'cards.scryfall.io']
     
     def __init__(self, *args, **kwargs):
         super(CardScraperSpider, self).__init__(*args, **kwargs)
@@ -45,6 +45,7 @@ class CardScraperSpider(scrapy.Spider):
         
         # Dictionary to cache existing card IDs per set_name_language
         self.existing_card_ids = {}
+        self.existing_card_urls = {}
         
         self.logger.info(f"Loaded {len(self.set_urls)} set URLs to process")
 
@@ -92,6 +93,40 @@ class CardScraperSpider(scrapy.Spider):
         self.existing_card_ids[key] = existing_ids
         return existing_ids
 
+    def _load_existing_card_urls(self, set_name, language):
+        """Load existing card URLs from JSONL file if it exists"""
+        key = f"{set_name}_{language}"
+        
+        # Check cache first
+        if key in self.existing_card_urls:
+            return self.existing_card_urls[key]
+        
+        # Check if JSONL file exists
+        jsonl_file = os.path.join(self.cards_data_dir, f"{key}.jsonl")
+        existing_urls = set()
+        
+        if os.path.exists(jsonl_file):
+            try:
+                with open(jsonl_file, 'r', encoding='utf-8') as f:
+                    for line in f:
+                        line = line.strip()
+                        if line:
+                            try:
+                                card_data = json.loads(line)
+                                card_url = card_data.get('scryfall_uri').replace('?utm_source=api','')
+                                if card_url:
+                                    existing_urls.add(card_url)
+                            except json.JSONDecodeError:
+                                continue
+                
+                self.logger.info(f"Found {len(existing_urls)} existing card urls in {key}.jsonl")
+            except Exception as e:
+                self.logger.warning(f"Error loading existing card urls from {jsonl_file}: {e}")
+        
+        # Cache the result
+        self.existing_card_urls[key] = existing_urls
+        return existing_urls
+
     def parse_set_page(self, response):
         """Parse a set page to extract all card URLs"""
         set_url = response.meta['set_url']
@@ -104,10 +139,10 @@ class CardScraperSpider(scrapy.Spider):
         language = path_parts[1] if len(path_parts) > 1 else 'en'
         
         # Load existing card IDs to skip already scraped cards
-        existing_ids = self._load_existing_card_ids(set_name, language)
+        existing_urls = self._load_existing_card_urls(set_name, language)
         
-        if existing_ids:
-            self.logger.info(f"Processing set: {set_name}, language: {language} (resuming - {len(existing_ids)} cards already scraped)")
+        if existing_urls:
+            self.logger.info(f"Processing set: {set_name}, language: {language} (resuming - {len(existing_urls)} cards already scraped)")
         else:
             self.logger.info(f"Processing set: {set_name}, language: {language}")
         
@@ -133,7 +168,10 @@ class CardScraperSpider(scrapy.Spider):
                 absolute_url = urljoin(response.url, link)
                 # Remove fragment if present
                 absolute_url = absolute_url.split('#')[0]
-                unique_card_urls.add(absolute_url)
+                if absolute_url not in existing_urls:
+                    unique_card_urls.add(absolute_url)
+                else:
+                    self.logger.debug(f"Skipping already scraped card: {absolute_url} ({set_name}/{language})")
         
         self.logger.info(f"Found {len(unique_card_urls)} unique card URLs in set {set_name}/{language}")
         
@@ -293,10 +331,10 @@ class CardScraperSpider(scrapy.Spider):
             card_id = card_data.get('id')
             
             # Check if this card was already scraped
-            existing_ids = self._load_existing_card_ids(set_name, language)
-            if card_id and card_id in existing_ids:
-                self.logger.debug(f"Skipping already scraped card: {card_id} ({set_name}/{language})")
-                return None
+            # existing_ids = self._load_existing_card_ids(set_name, language)
+            # if card_id and card_id in existing_ids:
+            #     self.logger.debug(f"Skipping already scraped card: {card_id} ({set_name}/{language})")
+            #     return None
             
             item = CardItem()
             item['set_name'] = set_name
@@ -304,8 +342,8 @@ class CardScraperSpider(scrapy.Spider):
             item['card_data'] = card_data
             
             # Add card ID to existing set to avoid duplicates in same run
-            if card_id:
-                existing_ids.add(card_id)
+            # if card_id:
+            #     existing_ids.add(card_id)
             
             self.logger.debug(f"Scraped card from {item['set_name']}/{item['language']}")
             return item

@@ -17,3 +17,5 @@ class CardItem(scrapy.Item):
     set_name = scrapy.Field()  # e.g., 'tmt', 'mar'
     language = scrapy.Field()  # e.g., 'en', 'es', 'fr'
     card_data = scrapy.Field()  # The full JSON card data
+    image_urls = scrapy.Field()  # Required by ImagesPipeline (populated by pipeline)
+    images = scrapy.Field()  # Populated by ImagesPipeline with download results

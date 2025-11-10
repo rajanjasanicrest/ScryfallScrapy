@@ -1,3 +1,7 @@
+import os
+
+from dotenv import load_dotenv
+
 # Scrapy settings for scryfall project
 #
 # For simplicity, this file contains only settings considered important or
@@ -15,6 +19,26 @@ NEWSPIDER_MODULE = "scryfall.spiders"
 ADDONS = {}
 
 
+# Load AWS credentials and bucket configuration from .env file
+load_dotenv()
+
+AWS_BUCKET_NAME = os.getenv("AWS_BUCKET_NAME")
+AWS_REGION_NAME = os.getenv("AWS_REGION_NAME", "us-east-2")
+AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID")
+AWS_SECRET_ACCESS_KEY = os.getenv("AWS_SECRET_ACCESS_KEY")
+
+if not AWS_BUCKET_NAME:
+    raise ValueError("AWS_BUCKET_NAME must be set in the environment (.env).")
+
+# Set AWS credentials as environment variables for S3FilesStore to use
+if AWS_ACCESS_KEY_ID:
+    os.environ["AWS_ACCESS_KEY_ID"] = AWS_ACCESS_KEY_ID
+if AWS_SECRET_ACCESS_KEY:
+    os.environ["AWS_SECRET_ACCESS_KEY"] = AWS_SECRET_ACCESS_KEY
+if AWS_REGION_NAME:
+    os.environ["AWS_DEFAULT_REGION"] = AWS_REGION_NAME
+
+
 # Crawl responsibly by identifying yourself (and your website) on the user-agent
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
@@ -23,12 +47,12 @@ ROBOTSTXT_OBEY = False
 
 # Concurrency and throttling settings
 # Be respectful to Scryfall's servers
-CONCURRENT_REQUESTS = 100
+CONCURRENT_REQUESTS = 40
 # CONCURRENT_REQUESTS_PER_DOMAIN = 2
 
-# DOWNLOADER_MIDDLEWARES = {
-#     'scryfall.middlewares.ConditionalZyteProxyMiddleware': 100,
-# }
+DOWNLOADER_MIDDLEWARES = {
+    'scryfall.middlewares.ConditionalZyteProxyMiddleware': 100,
+}
 
 # Disable cookies (enabled by default)
 #COOKIES_ENABLED = False
@@ -73,7 +97,7 @@ DEFAULT_REQUEST_HEADERS = {
 # See https://docs.scrapy.org/en/latest/topics/item-pipeline.html
 # Lower numbers run first - images pipeline adds URLs before saving
 ITEM_PIPELINES = {
-    "scryfall.pipelines.CardImagesPipeline": 200,  # Run first to add front_url/back_url
+    "scryfall.pipelines.ScryfallImagesPipeline": 200,  # Run first to add front_url/back_url
     "scryfall.pipelines.CardSetPipeline": 300,     # Then save to files
 }
 
@@ -102,4 +126,11 @@ ITEM_PIPELINES = {
 FEED_EXPORT_ENCODING = "utf-8"
 RETRY_ENABLED = True
 RETRY_TIMES = 50
-LOG_LEVEL="INFO"
+LOG_LEVEL="DEBUG"
+
+# Scrapy ImagesPipeline / S3 media configuration
+IMAGES_STORE = f"s3://{AWS_BUCKET_NAME}/"
+MEDIA_ALLOW_REDIRECTS = True
+
+# AWS credentials for S3FilesStore (Scrapy reads these from settings)
+# These are already set above from .env file
