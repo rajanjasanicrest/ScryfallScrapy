@@ -106,8 +106,26 @@ class CardScraperSpider(scrapy.Spider):
 
     def parse_card_page_for_json_url(self, response):
         """Parse card page to find JSON URL, then request it"""
+        # Check if response is already JSON
+        content_type = response.headers.get('Content-Type', b'').decode('utf-8', errors='ignore').lower()
+        if 'application/json' in content_type or response.url.endswith('?format=json'):
+            # Response is already JSON, use it directly
+            self.logger.debug(f"Response is already JSON: {response.url}")
+            item = self.parse_card_json(response)
+            if item:
+                yield item
+            return
+        
+        # Check retry count
+        retry_count = response.meta.get('retry_count', 0)
+        max_retries = 2
+        
         # Find any URL in the response that contains format=json
-        json_url = self.get_json_url(response)
+        try:
+            json_url = self.get_json_url(response)
+        except Exception as e:
+            self.logger.warning(f"Error extracting JSON URL from {response.url}: {e}")
+            json_url = None
         
         if json_url:
             yield scrapy.Request(
@@ -121,20 +139,50 @@ class CardScraperSpider(scrapy.Spider):
                 errback=self.handle_error
             )
         else:
-            self.logger.warning(f"Could not find format=json URL in response from {response.url}")
+            # Retry the request if we haven't exceeded max retries
+            if retry_count < max_retries:
+                self.logger.info(f"Retrying {response.url} (attempt {retry_count + 1}/{max_retries})")
+                yield scrapy.Request(
+                    url=response.url,
+                    callback=self.parse_card_page_for_json_url,
+                    meta={
+                        'set_name': response.meta['set_name'],
+                        'language': response.meta['language'],
+                        'original_card_url': response.meta.get('original_card_url', response.url),
+                        'retry_count': retry_count + 1
+                    },
+                    errback=self.handle_error,
+                    dont_filter=True  # Allow retrying the same URL
+                )
+            else:
+                self.logger.warning(f"Could not find format=json URL in response from {response.url} after {max_retries} retries")
 
     def get_json_url(self, response):
         """Find any URL in the response that has format=json in it"""
-        # Search for links with format=json in href
-        json_urls = response.css('a[href*="format=json"]::attr(href)').getall()
+        # Check if response is TextResponse before using CSS selectors
+        from scrapy.http import TextResponse
+        if not isinstance(response, TextResponse):
+            # Response is not text/HTML, fall back to URL construction
+            self.logger.debug(f"Response is not TextResponse, constructing JSON URL from {response.url}")
+            return self._construct_json_url(response.url)
         
-        # Also search using XPath for any attribute containing format=json
-        json_urls.extend(response.xpath('//@href[contains(., "format=json")]').getall())
-        json_urls.extend(response.xpath('//@src[contains(., "format=json")]').getall())
-        json_urls.extend(response.xpath('//@data-url[contains(., "format=json")]').getall())
+        json_urls = []
         
-        # Also search in script tags and other text content
-        json_urls.extend(response.xpath('//script/text()[contains(., "format=json")]').getall())
+        try:
+            # Search for links with format=json in href
+            json_urls.extend(response.css('a[href*="format=json"]::attr(href)').getall())
+            
+            # Also search using XPath for any attribute containing format=json
+            json_urls.extend(response.xpath('//@href[contains(., "format=json")]').getall())
+            json_urls.extend(response.xpath('//@src[contains(., "format=json")]').getall())
+            json_urls.extend(response.xpath('//@data-url[contains(., "format=json")]').getall())
+            
+            # Also search in script tags and other text content
+            json_urls.extend(response.xpath('//script/text()[contains(., "format=json")]').getall())
+        except Exception as e:
+            # If CSS/XPath fails, fall back to URL construction
+            self.logger.debug(f"Could not parse response HTML: {e}, constructing JSON URL")
+            return self._construct_json_url(response.url)
         
         # Remove duplicates and make absolute URLs
         unique_json_urls = set()
@@ -162,11 +210,15 @@ class CardScraperSpider(scrapy.Spider):
             return json_url
         
         # Fallback: construct JSON URL from current response URL
-        parsed = urlparse(response.url)
+        return self._construct_json_url(response.url)
+    
+    def _construct_json_url(self, url):
+        """Construct JSON format URL from a given URL"""
+        parsed = urlparse(url)
         if 'format=json' in parsed.query:
-            return response.url
+            return url
         
-        # Construct JSON format URL as fallback
+        # Construct JSON format URL
         if parsed.query:
             query_params = parse_qs(parsed.query)
             query_params['format'] = ['json']
@@ -183,7 +235,7 @@ class CardScraperSpider(scrapy.Spider):
             ''
         ))
         
-        self.logger.debug(f"Using constructed JSON URL (fallback): {json_url}")
+        self.logger.debug(f"Using constructed JSON URL: {json_url}")
         return json_url
 
     def parse_card_json(self, response):

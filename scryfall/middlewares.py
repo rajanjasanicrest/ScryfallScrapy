@@ -105,19 +105,20 @@ class ScryfallDownloaderMiddleware:
 
 class ConditionalZyteProxyMiddleware:
     def process_request(self, request, spider):
-        spider.logger.debug("Using Zyte proxy for: %s", request.url)
+        if request.meta.get('proxy'):
+            spider.logger.debug("Using Zyte proxy for: %s", request.url)
 
-        request.meta['proxy'] = 'http://api.zyte.com:8011'
+            request.meta['proxy'] = 'http://api.zyte.com:8011'
 
-        api_key = os.getenv('ZYTE_SMARTPROXY_APIKEY')
-        spider.logger.debug("*"*50)
-        spider.logger.debug(api_key)
-        spider.logger.debug("*"*50)
-        if not api_key:
-            spider.logger.error("ZYTE_SMARTPROXY_APIKEY is missing")
-            return
+            api_key = os.getenv('ZYTE_SMARTPROXY_APIKEY')
+            spider.logger.debug("*"*50)
+            spider.logger.debug(api_key)
+            spider.logger.debug("*"*50)
+            if not api_key:
+                spider.logger.error("ZYTE_SMARTPROXY_APIKEY is missing")
+                return
 
-        token = base64.b64encode(f"{api_key}:".encode()).decode()
-        request.headers['Proxy-Authorization'] = f'Basic {token}'
+            token = base64.b64encode(f"{api_key}:".encode()).decode()
+            request.headers['Proxy-Authorization'] = f'Basic {token}'
 
-        return None
+            return None
