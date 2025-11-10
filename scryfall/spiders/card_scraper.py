@@ -1,0 +1,209 @@
+import scrapy
+import json
+import os
+import re
+from urllib.parse import urlparse, urljoin, urlunparse, parse_qs, urlencode
+from scryfall.items import CardItem
+
+
+class CardScraperSpider(scrapy.Spider):
+    name = "card_scraper"
+    allowed_domains = ["scryfall.com", "api.scryfall.com"]
+    
+    def __init__(self, *args, **kwargs):
+        super(CardScraperSpider, self).__init__(*args, **kwargs)
+        # Load set URLs from JSON file
+        sets_file = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), 'sets_urls.json')
+        with open(sets_file, 'r', encoding='utf-8') as f:
+            all_set_urls = json.load(f)
+        
+        # Allow offset and limit for processing sets (e.g., -a offset_sets=5 -a limit_sets=10)
+        offset = int(kwargs.get('offset_sets', 0))
+        limit = int(kwargs.get('limit_sets', 0))
+        
+        # Apply offset first
+        if offset > 0:
+            if offset >= len(all_set_urls):
+                self.logger.error(f"Offset {offset} is greater than or equal to total sets ({len(all_set_urls)})")
+                self.set_urls = []
+            else:
+                all_set_urls = all_set_urls[offset:]
+                self.logger.info(f"Starting from set #{offset + 1} (offset: {offset})")
+        
+        # Then apply limit if specified
+        if limit > 0:
+            self.set_urls = all_set_urls[:limit]
+            if offset > 0:
+                self.logger.info(f"TEST MODE: Processing sets {offset + 1} to {offset + limit} ({limit} sets)")
+            else:
+                self.logger.info(f"TEST MODE: Limited to first {limit} sets")
+        else:
+            self.set_urls = all_set_urls
+        
+        self.logger.info(f"Loaded {len(self.set_urls)} set URLs to process")
+
+    def start_requests(self):
+        """Start by requesting each set URL"""
+        for item in self.set_urls:
+            set_url = item['url']
+            yield scrapy.Request(
+                url=set_url,
+                callback=self.parse_set_page,
+                meta={'set_url': set_url}
+            )
+
+    def parse_set_page(self, response):
+        """Parse a set page to extract all card URLs"""
+        set_url = response.meta['set_url']
+        
+        # Extract set_name and language from the URL
+        parsed = urlparse(set_url)
+        path = parsed.path  # e.g., '/sets/tmt' or '/sets/mar/es'
+        path_parts = path.replace('/sets/', '').split('/')
+        set_name = path_parts[0]
+        language = path_parts[1] if len(path_parts) > 1 else 'en'
+        
+        self.logger.info(f"Processing set: {set_name}, language: {language}")
+        
+        # Find all links containing '/card/' in the href
+        card_links = response.css('a[href*="/card/"]::attr(href)').getall()
+        
+        # Also check for card links in data attributes or other places
+        # Some cards might be in different HTML structures
+        card_links.extend(response.xpath('//a[contains(@href, "/card/")]/@href').getall())
+        
+        # Check if cards are loaded via JavaScript/API - look for data attributes
+        # Some set pages might have card data in data attributes
+        card_data_attrs = response.xpath('//*[@data-card-id or @data-card-name]').getall()
+        
+        # If no card links found, log a warning
+        if not card_links and not card_data_attrs:
+            self.logger.warning(f"No card links found on {set_url}. Page might use JavaScript to load cards.")
+        
+        # Remove duplicates and make absolute URLs
+        unique_card_urls = set()
+        for link in card_links:
+            if '/card/' in link:
+                absolute_url = urljoin(response.url, link)
+                # Remove fragment if present
+                absolute_url = absolute_url.split('#')[0]
+                unique_card_urls.add(absolute_url)
+        
+        self.logger.info(f"Found {len(unique_card_urls)} unique card URLs in set {set_name}/{language}")
+        
+        # For each card URL, first request the card page to find JSON URL
+        for card_url in unique_card_urls:
+            yield scrapy.Request(
+                url=card_url,
+                callback=self.parse_card_page_for_json_url,
+                meta={
+                    'set_name': set_name,
+                    'language': language,
+                    'original_card_url': card_url
+                },
+                errback=self.handle_error
+            )
+
+    def parse_card_page_for_json_url(self, response):
+        """Parse card page to find JSON URL, then request it"""
+        # Find any URL in the response that contains format=json
+        json_url = self.get_json_url(response)
+        
+        if json_url:
+            yield scrapy.Request(
+                url=json_url,
+                callback=self.parse_card_json,
+                meta={
+                    'set_name': response.meta['set_name'],
+                    'language': response.meta['language'],
+                    'original_card_url': response.meta['original_card_url']
+                },
+                errback=self.handle_error
+            )
+        else:
+            self.logger.warning(f"Could not find format=json URL in response from {response.url}")
+
+    def get_json_url(self, response):
+        """Find any URL in the response that has format=json in it"""
+        # Search for links with format=json in href
+        json_urls = response.css('a[href*="format=json"]::attr(href)').getall()
+        
+        # Also search using XPath for any attribute containing format=json
+        json_urls.extend(response.xpath('//@href[contains(., "format=json")]').getall())
+        json_urls.extend(response.xpath('//@src[contains(., "format=json")]').getall())
+        json_urls.extend(response.xpath('//@data-url[contains(., "format=json")]').getall())
+        
+        # Also search in script tags and other text content
+        json_urls.extend(response.xpath('//script/text()[contains(., "format=json")]').getall())
+        
+        # Remove duplicates and make absolute URLs
+        unique_json_urls = set()
+        for url in json_urls:
+            if 'format=json' in url:
+                # Extract URL from text if it's in a script tag
+                if url.startswith('http'):
+                    absolute_url = urljoin(response.url, url)
+                else:
+                    # Try to extract URL from text content
+                    url_pattern = r'https?://[^\s"\'<>]+format=json[^\s"\'<>]*'
+                    matches = re.findall(url_pattern, url)
+                    if matches:
+                        absolute_url = matches[0]
+                    else:
+                        absolute_url = urljoin(response.url, url)
+                
+                absolute_url = absolute_url.split('#')[0]  # Remove fragment
+                unique_json_urls.add(absolute_url)
+        
+        if unique_json_urls:
+            # Return the first found JSON URL
+            json_url = list(unique_json_urls)[0]
+            self.logger.debug(f"Found JSON URL: {json_url}")
+            return json_url
+        
+        # Fallback: construct JSON URL from current response URL
+        parsed = urlparse(response.url)
+        if 'format=json' in parsed.query:
+            return response.url
+        
+        # Construct JSON format URL as fallback
+        if parsed.query:
+            query_params = parse_qs(parsed.query)
+            query_params['format'] = ['json']
+        else:
+            query_params = {'format': ['json']}
+        
+        new_query = urlencode(query_params, doseq=True)
+        json_url = urlunparse((
+            parsed.scheme,
+            parsed.netloc,
+            parsed.path,
+            parsed.params,
+            new_query,
+            ''
+        ))
+        
+        self.logger.debug(f"Using constructed JSON URL (fallback): {json_url}")
+        return json_url
+
+    def parse_card_json(self, response):
+        """Parse the JSON response from a card URL"""
+        try:
+            card_data = json.loads(response.text)
+            
+            item = CardItem()
+            item['set_name'] = response.meta['set_name']
+            item['language'] = response.meta['language']
+            item['card_data'] = card_data
+            
+            self.logger.debug(f"Scraped card from {item['set_name']}/{item['language']}")
+            return item
+            
+        except json.JSONDecodeError as e:
+            self.logger.error(f"Failed to parse JSON from {response.url}: {e}")
+            return None
+
+    def handle_error(self, failure):
+        """Handle request errors"""
+        self.logger.error(f"Request failed: {failure.request.url}")
+        self.logger.error(f"Error: {failure.value}")
